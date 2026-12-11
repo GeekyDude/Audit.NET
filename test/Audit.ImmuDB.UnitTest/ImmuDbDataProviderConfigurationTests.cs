@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using Audit.Core;
 using Audit.Core.ConfigurationApi;
 using Audit.ImmuDB.Providers;
@@ -21,7 +22,8 @@ namespace Audit.ImmuDB.UnitTest
                 .KeySelector(_ => "key")
                 .ValueSelector(_ => "value")
                 .UseVerifiedMethods()
-                .MaxConcurrentWrites(4));
+                .MaxBatchSize(64)
+                .ConcurrentBatches(4));
 
             Assert.That(dp.DatabaseName.GetValue(null), Is.EqualTo("database"));
             Assert.That(dp.Username.GetValue(null), Is.EqualTo("username"));
@@ -30,21 +32,54 @@ namespace Audit.ImmuDB.UnitTest
             Assert.That(dp.ValueSelector(new AuditEvent()), Is.EqualTo("value"));
             Assert.That(dp.ClientBuilderAction, Is.Not.Null);
             Assert.That(dp.UseVerifiedMethods, Is.True);
-            Assert.That(dp.MaxConcurrentWrites, Is.EqualTo(4));
+            Assert.That(dp.MaxBatchSize, Is.EqualTo(64));
+            Assert.That(dp.ConcurrentBatches, Is.EqualTo(4));
         }
 
         [Test]
-        public void ImmuDbDataProvider_MaxConcurrentWrites_Default()
+        public void ImmuDbDataProvider_Batching_Defaults()
         {
             var dp = new ImmuDbDataProvider(c => c.Database("database"));
 
-            Assert.That(dp.MaxConcurrentWrites, Is.EqualTo(ImmuDbDataProvider.DefaultMaxConcurrentWrites));
+            Assert.That(dp.MaxBatchSize, Is.EqualTo(ImmuDbDataProvider.DefaultMaxBatchSize));
+            Assert.That(dp.ConcurrentBatches, Is.EqualTo(ImmuDbDataProvider.DefaultConcurrentBatches));
         }
 
         [Test]
-        public void ImmuDbDataProvider_MaxConcurrentWrites_MustBePositive()
+        public void ImmuDbDataProvider_Batching_MustBePositive()
         {
-            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider(c => c.MaxConcurrentWrites(0)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider(c => c.MaxBatchSize(0)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider(c => c.ConcurrentBatches(0)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider { MaxBatchSize = 0 });
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ImmuDbDataProvider { ConcurrentBatches = -1 });
+        }
+
+        [Test]
+        public async Task ServerBusyRetry_RetriesOnlyTheConcurrencyLimitError()
+        {
+            var calls = 0;
+            await ServerBusyRetry.RunAsync(() =>
+            {
+                calls++;
+                return calls < 3 ? throw new InvalidOperationException("Status(StatusCode=\"Unknown\", Detail=\"max concurrency limit exceeded\")") : Task.CompletedTask;
+            });
+            Assert.That(calls, Is.EqualTo(3));
+
+            calls = 0;
+            Assert.ThrowsAsync<InvalidOperationException>(() => ServerBusyRetry.RunAsync(() =>
+            {
+                calls++;
+                throw new InvalidOperationException("duplicated key");
+            }));
+            Assert.That(calls, Is.EqualTo(1), "Other errors are not retried");
+
+            calls = 0;
+            Assert.ThrowsAsync<InvalidOperationException>(() => ServerBusyRetry.RunAsync(() =>
+            {
+                calls++;
+                throw new InvalidOperationException("max concurrency limit exceeded");
+            }));
+            Assert.That(calls, Is.EqualTo(10), "Gives up after 10 attempts");
         }
 
         [Test]
@@ -58,4 +93,4 @@ namespace Audit.ImmuDB.UnitTest
             Assert.That(Configuration.DataProvider, Is.TypeOf<ImmuDbDataProvider>());
         }
     }
-}
+}

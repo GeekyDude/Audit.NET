@@ -16,7 +16,8 @@ namespace Audit.ImmuDB.ConfigurationApi
         internal Func<AuditEvent, byte[]> _keySelector;
         internal Func<AuditEvent, byte[]> _valueSelector;
         internal bool _useVerifiedMethods;
-        internal int? _maxConcurrentWrites;
+        internal int? _maxBatchSize;
+        internal int? _concurrentBatches;
 
         public IImmuDbProviderConfigurator ClientBuilder(Action<ImmuClientBuilder> clientBuilderAction)
         {
@@ -84,13 +85,23 @@ namespace Audit.ImmuDB.ConfigurationApi
             return this;
         }
 
-        public IImmuDbProviderConfigurator MaxConcurrentWrites(int maxConcurrentWrites)
+        public IImmuDbProviderConfigurator MaxBatchSize(int maxBatchSize)
         {
-            if (maxConcurrentWrites < 1)
+            if (maxBatchSize < 1)
             {
-                throw new ArgumentOutOfRangeException(nameof(maxConcurrentWrites), "Must be greater than zero.");
+                throw new ArgumentOutOfRangeException(nameof(maxBatchSize), "Must be greater than zero.");
             }
-            _maxConcurrentWrites = maxConcurrentWrites;
+            _maxBatchSize = maxBatchSize;
+            return this;
+        }
+
+        public IImmuDbProviderConfigurator ConcurrentBatches(int concurrentBatches)
+        {
+            if (concurrentBatches < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(concurrentBatches), "Must be greater than zero.");
+            }
+            _concurrentBatches = concurrentBatches;
             return this;
         }
 

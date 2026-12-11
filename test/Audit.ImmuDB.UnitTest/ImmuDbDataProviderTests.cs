@@ -505,10 +505,11 @@ namespace Audit.ImmuDB.UnitTest
                 .Username(UsernameUnverified)
                 .Password(Password)
                 .ClientBuilder(b => b.WithServerUrl(ServerUrl))
-                .MaxConcurrentWrites(8)
+                .MaxBatchSize(16)
+                .ConcurrentBatches(2)
                 .ValueSelector(ev => ev.EventType));
 
-            var events = new AuditEvent[64];
+            var events = new AuditEvent[200];
             var tasks = new Task<object>[events.Length];
             for (int i = 0; i < events.Length; i++)
             {
@@ -518,9 +519,77 @@ namespace Audit.ImmuDB.UnitTest
             var keys = await Task.WhenAll(tasks);
 
             var client = await provider.GetClientAsync(null);
+            var txIds = new HashSet<ulong>();
             for (int i = 0; i < keys.Length; i++)
             {
                 var entry = await client.Get((byte[])keys[i], 0UL);
+                Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes(events[i].EventType)));
+                txIds.Add(entry.Tx);
+            }
+
+            // Concurrent events are committed together: fewer transactions than events
+            Assert.That(txIds.Count, Is.LessThan(events.Length));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_Batch_SameKeyFallsBackToSingleWrites()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            // The same key twice in one transaction is rejected by ImmuDB ("duplicated key"):
+            // the batch must fall back to one write per event, and every caller must succeed
+            var key = $"same-key-{Guid.NewGuid()}";
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .KeySelector(_ => Encoding.UTF8.GetBytes(key))
+                .ValueSelector(ev => Encoding.UTF8.GetBytes(ev.EventType))
+                .ConcurrentBatches(1));
+
+            var tasks = new Task<object>[32];
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                tasks[i] = provider.InsertEventAsync(new AuditEvent() { EventType = $"SameKey{i}" });
+            }
+            await Task.WhenAll(tasks);
+
+            var client = await provider.GetClientAsync(null);
+            var entry = await client.Get(key);
+            Assert.That(Encoding.UTF8.GetString(entry.Value), Does.StartWith("SameKey"));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbDataProvider_MixedVerifiedAndExpiringWrites()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            // Verified writes (one at a time) and expiring writes (ConcurrentBatches slots) on the same client at the same time
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseVerified)
+                .Username(UsernameVerified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl))
+                .UseVerifiedMethods()
+                .ValueSelector(ev => Encoding.UTF8.GetBytes(ev.EventType))
+                .ExpirationTimeout(ev => ev.EventType.EndsWith("0") ? (TimeSpan?)TimeSpan.FromMinutes(10) : null));
+
+            var events = new AuditEvent[64];
+            var tasks = new Task<object>[events.Length];
+            for (int i = 0; i < events.Length; i++)
+            {
+                events[i] = new AuditEvent() { EventType = $"Mixed{i}{i % 2}" };
+                tasks[i] = provider.InsertEventAsync(events[i]);
+            }
+            var keys = await Task.WhenAll(tasks);
+
+            var client = await provider.GetClientAsync(null);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var entry = await client.VerifiedGet((byte[])keys[i]);
                 Assert.That(entry.Value, Is.EqualTo(Encoding.UTF8.GetBytes(events[i].EventType)));
             }
 

@@ -81,11 +81,18 @@ namespace Audit.ImmuDB.ConfigurationApi
         IImmuDbProviderConfigurator UseVerifiedMethods(bool useVerifiedMethods = true);
 
         /// <summary>
-        /// Sets the maximum number of non-verified writes in flight at once per ImmuDB connection. Default is 16.
-        /// Verified writes are always executed one at a time per connection.
+        /// Sets the maximum number of events written in one transaction by the batched writes (neither verified nor expiring). Default is 256.
+        /// Concurrent events for the same connection are committed together, and each caller waits for the commit of its own event. Set to 1 to write every event in its own transaction.
         /// </summary>
-        /// <param name="maxConcurrentWrites">The maximum number of concurrent writes. Must be greater than zero.</param>
-        IImmuDbProviderConfigurator MaxConcurrentWrites(int maxConcurrentWrites);
+        /// <param name="maxBatchSize">The maximum batch size. Must be greater than zero.</param>
+        IImmuDbProviderConfigurator MaxBatchSize(int maxBatchSize);
+
+        /// <summary>
+        /// Sets the number of batches (or expiring writes) in flight at once per ImmuDB connection. Default is 1.
+        /// ImmuDB limits the concurrent commits of a database for all of its clients together (30 by default).
+        /// </summary>
+        /// <param name="concurrentBatches">The number of concurrent batches. Must be greater than zero.</param>
+        IImmuDbProviderConfigurator ConcurrentBatches(int concurrentBatches);
 
         /// <summary>
         /// Sets the expiration timeout for the events stored in ImmuDB. If not set, events will not expire.

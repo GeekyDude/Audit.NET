@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -30,22 +31,31 @@ namespace Audit.ImmuDB.Providers;
 /// <item><b>ValueSelector</b>: <c>Func&lt;AuditEvent, byte[]&gt;</c> to select the value for the event. Default is the event serialized to JSON and converted to a byte array.</item>
 /// <item><b>UseVerifiedMethods</b>: <c>bool</c> indicating whether to use verified methods for setting values. Default is <c>false</c>.</item>
 /// <item><b>ExpirationTimeout</b>: <c>TimeSpan</c> indicating the expiration timeout for the events stored in ImmuDB. If not set or set to NULL, events will not expire.</item>
-/// <item><b>MaxConcurrentWrites</b>: <c>int</c> maximum number of non-verified writes in flight at once per ImmuDB connection. Default is 16.</item>
+/// <item><b>MaxBatchSize</b>: <c>int</c> maximum number of events written in one transaction by the batched (non-verified, non-expiring) writes. Default is 256.</item>
+/// <item><b>ConcurrentBatches</b>: <c>int</c> number of batches in flight at once per ImmuDB connection. Default is 1.</item>
 /// </list>
 /// </remarks>
 public class ImmuDbDataProvider : AuditDataProvider
 {
     /// <summary>
-    /// Default value for <see cref="MaxConcurrentWrites"/>.
+    /// Default value for <see cref="MaxBatchSize"/>.
     /// </summary>
-    public const int DefaultMaxConcurrentWrites = 16;
+    public const int DefaultMaxBatchSize = 256;
+
+    /// <summary>
+    /// Default value for <see cref="ConcurrentBatches"/>.
+    /// </summary>
+    public const int DefaultConcurrentBatches = 1;
 
     // One client per server/database/credentials. Lazy ensures that concurrent first calls open a single client (and a single server session).
     private static readonly ConcurrentDictionary<uint, Lazy<Task<ImmuClient>>> ClientCache = new();
     // VerifiedSet reads and updates the client's local verified state, so verified writes on one client must not overlap.
     private static readonly ConcurrentDictionary<uint, SemaphoreSlim> VerifiedLocks = new();
-    // Set and ExpirableSet are stateless calls multiplexed over the client's gRPC channel; they are only bounded so the server's concurrent-write limit is not exceeded.
-    private static readonly ConcurrentDictionary<uint, SemaphoreSlim> WriteSlots = new();
+    // Non-verified, non-expiring writes: group commit, ConcurrentBatches SetAll transactions in flight per connection (default 1).
+    // ImmuDB limits concurrent commits per database (default 30) for all its clients together, so the per-connection count must stay small.
+    private static readonly ConcurrentDictionary<uint, Lazy<ImmuDbBatchWriter>> BatchWriters = new();
+    // ExpirableSet cannot be batched (SetAll does not carry the expiration metadata): bounded to ConcurrentBatches writes in flight per connection.
+    private static readonly ConcurrentDictionary<uint, SemaphoreSlim> ExpirableSlots = new();
     
     /// <summary>
     /// Action to configure the ImmuDB client.
@@ -87,18 +97,47 @@ public class ImmuDbDataProvider : AuditDataProvider
     /// </summary>
     public bool UseVerifiedMethods { get; set; }
 
+    private int _maxBatchSize = DefaultMaxBatchSize;
+    private int _concurrentBatches = DefaultConcurrentBatches;
+
     /// <summary>
-    /// Maximum number of non-verified writes (<c>Set</c> / <c>ExpirableSet</c>) in flight at once per ImmuDB connection (server, database and credentials).
-    /// The limit is shared by all the providers using the same connection, and is taken from the first one that writes to it.
-    /// Verified writes are always executed one at a time per connection. Default is 16.
+    /// Maximum number of events written in one transaction (<c>SetAll</c>) by the batched writes: those that are neither verified nor expiring.
+    /// Concurrent audit events for the same connection (server, database and credentials) are queued and committed together; each caller waits for the commit of its own event.
+    /// Must not exceed the database's maximum entries per transaction (1024 by default). Default is 256. Set to 1 to write every event in its own transaction.
+    /// The value is shared by all the providers using the same connection, and is taken from the first one that writes to it.
     /// </summary>
-    public int MaxConcurrentWrites { get; set; } = DefaultMaxConcurrentWrites;
+    public int MaxBatchSize
+    {
+        get => _maxBatchSize;
+        set => _maxBatchSize = value >= 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.");
+    }
+
+    /// <summary>
+    /// Number of batches (or expiring writes) in flight at once per ImmuDB connection. Default is 1: a single writer already adapts, since the batch grows with the number of waiting events.
+    /// ImmuDB limits the concurrent commits of a database for all of its clients together (30 by default), so with N application instances
+    /// up to N x ConcurrentBatches transactions may be in flight. Verified writes are always executed one at a time per connection.
+    /// The value is shared by all the providers using the same connection, and is taken from the first one that writes to it.
+    /// </summary>
+    public int ConcurrentBatches
+    {
+        get => _concurrentBatches;
+        set => _concurrentBatches = value >= 1 ? value : throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than zero.");
+    }
     
     static ImmuDbDataProvider()
     {
         // Register the ImmuDB SDK resources release on process exit
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
+            try
+            {
+                // Commit what is already queued before the SDK resources are released
+                Task.WhenAll(BatchWriters.Values.Where(w => w.IsValueCreated).Select(w => w.Value.StopAsync())).Wait(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // Ignore any exceptions while draining the queued writes
+            }
             try
             {
                 ImmuClient.ReleaseSdkResources();
@@ -136,9 +175,13 @@ public class ImmuDbDataProvider : AuditDataProvider
             ValueSelector = immuConfig._valueSelector;
             UseVerifiedMethods = immuConfig._useVerifiedMethods;
             ExpirationTimeout = immuConfig._timeout;
-            if (immuConfig._maxConcurrentWrites.HasValue)
+            if (immuConfig._maxBatchSize.HasValue)
             {
-                MaxConcurrentWrites = immuConfig._maxConcurrentWrites.Value;
+                MaxBatchSize = immuConfig._maxBatchSize.Value;
+            }
+            if (immuConfig._concurrentBatches.HasValue)
+            {
+                ConcurrentBatches = immuConfig._concurrentBatches.Value;
             }
         }
     }
@@ -186,11 +229,21 @@ public class ImmuDbDataProvider : AuditDataProvider
         var value = ValueSelector?.Invoke(auditEvent) ?? Utils.ToByteArray(auditEvent.ToJson());
         var expiration = ExpirationTimeout.GetValue(auditEvent);
 
-        var verified = !expiration.HasValue && UseVerifiedMethods;
+        if (!expiration.HasValue && !UseVerifiedMethods)
+        {
+            // Batched: queued, and committed together with the other events waiting on this connection.
+            // The cancellation token is honored until the event is queued; once queued, it is written.
+            cancellationToken.ThrowIfCancellationRequested();
+            var writer = BatchWriters.GetOrAdd(hash, _ => new Lazy<ImmuDbBatchWriter>(() => new ImmuDbBatchWriter(client, MaxBatchSize, ConcurrentBatches))).Value;
+            await writer.WriteAsync(key, value);
+            return;
+        }
 
-        var semaphore = verified
-            ? VerifiedLocks.GetOrAdd(hash, _ => new SemaphoreSlim(1, 1))
-            : WriteSlots.GetOrAdd(hash, _ => new SemaphoreSlim(Math.Max(1, MaxConcurrentWrites)));
+        // Expiring writes take one of ConcurrentBatches slots. Verified writes run one at a time:
+        // VerifiedSet reads and then replaces the client's local verified state.
+        var semaphore = expiration.HasValue
+            ? ExpirableSlots.GetOrAdd(hash, _ => new SemaphoreSlim(ConcurrentBatches))
+            : VerifiedLocks.GetOrAdd(hash, _ => new SemaphoreSlim(1, 1));
 
         await semaphore.WaitAsync(cancellationToken);
 
@@ -198,15 +251,11 @@ public class ImmuDbDataProvider : AuditDataProvider
         {
             if (expiration.HasValue)
             {
-                await client.ExpirableSet(key, value, DateTime.Now.Add(expiration.Value));
-            }
-            else if (verified)
-            {
-                await client.VerifiedSet(key, value);
+                await ServerBusyRetry.RunAsync(() => client.ExpirableSet(key, value, DateTime.Now.Add(expiration.Value)));
             }
             else
             {
-                await client.Set(key, value);
+                await ServerBusyRetry.RunAsync(() => client.VerifiedSet(key, value));
             }
         }
         finally
@@ -220,6 +269,14 @@ public class ImmuDbDataProvider : AuditDataProvider
     /// </summary>
     internal static async Task ResetClientCacheAsync()
     {
+        foreach (var writer in BatchWriters.Values)
+        {
+            if (writer.IsValueCreated)
+            {
+                await writer.Value.StopAsync();
+            }
+        }
+        BatchWriters.Clear();
         foreach (var lazyClient in ClientCache.Values)
         {
             if (lazyClient.IsValueCreated && lazyClient.Value.Status == TaskStatus.RanToCompletion)
@@ -229,7 +286,7 @@ public class ImmuDbDataProvider : AuditDataProvider
         }
         ClientCache.Clear();
         VerifiedLocks.Clear();
-        WriteSlots.Clear();
+        ExpirableSlots.Clear();
     }
 
     private async Task<(uint Hash, ImmuClient Client)> GetOrCreateClientAsync(AuditEvent auditEvent)
