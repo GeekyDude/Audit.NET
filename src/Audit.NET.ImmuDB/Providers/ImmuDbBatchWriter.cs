@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 using ImmuDB;
@@ -11,7 +12,7 @@ namespace Audit.ImmuDB.Providers;
 
 /// <summary>
 /// Group commit for the non-verified, non-expiring writes of one ImmuDB connection.
-/// Callers queue their key/value and await its commit. A fixed number of writer loops (one by default) take what is queued,
+/// Callers queue their key/value in a channel and await its commit. A fixed number of writer loops (one by default) take what is queued,
 /// up to a maximum batch size, and write it with a single <c>SetAll</c> (one transaction), then complete every caller of that batch.
 /// Nothing is acknowledged before it is committed, and the number of transactions in flight per connection stays at the number of writer loops,
 /// however many requests are waiting.
@@ -20,33 +21,38 @@ internal sealed class ImmuDbBatchWriter
 {
     private readonly ImmuClient _client;
     private readonly int _maxBatchSize;
-    private readonly ConcurrentQueue<PendingWrite> _queue = new();
-    private readonly SemaphoreSlim _signal = new(0);
+    private readonly Channel<PendingWrite> _channel;
     private readonly Task[] _writers;
-    private volatile bool _stopping;
 
     public ImmuDbBatchWriter(ImmuClient client, int maxBatchSize, int concurrentBatches)
     {
         _client = client;
         _maxBatchSize = Math.Max(1, maxBatchSize);
-        _writers = Enumerable.Range(0, Math.Max(1, concurrentBatches))
+        var writerCount = Math.Max(1, concurrentBatches);
+        _channel = Channel.CreateUnbounded<PendingWrite>(new UnboundedChannelOptions
+        {
+            SingleReader = writerCount == 1,
+            SingleWriter = false
+        });
+        _writers = Enumerable.Range(0, writerCount)
             .Select(_ => Task.Run(RunAsync))
             .ToArray();
     }
 
     /// <summary>
     /// Queues a write and completes when it is committed, or faults with the error of the write.
+    /// Throws <see cref="ObjectDisposedException"/> once <see cref="StopAsync"/> has been called.
     /// </summary>
     public Task WriteAsync(byte[] key, byte[] value)
     {
-        if (_stopping)
+        var pending = new PendingWrite(key, value);
+
+        // Fails once the channel is completed. A write accepted before that is always read by a writer loop,
+        // which only exits when the channel is completed and empty, so no accepted write is left uncompleted.
+        if (!_channel.Writer.TryWrite(pending))
         {
             throw new ObjectDisposedException(nameof(ImmuDbBatchWriter));
         }
-
-        var pending = new PendingWrite(key, value);
-        _queue.Enqueue(pending);
-        _signal.Release();
 
         return pending.Completion.Task;
     }
@@ -56,44 +62,29 @@ internal sealed class ImmuDbBatchWriter
     /// </summary>
     public Task StopAsync()
     {
-        _stopping = true;
-        _signal.Release(_writers.Length);
+        _channel.Writer.TryComplete();
 
         return Task.WhenAll(_writers);
     }
 
     private async Task RunAsync()
     {
+        var reader = _channel.Reader;
         var batch = new List<PendingWrite>(_maxBatchSize);
-        while (true)
-        {
-            if (!_stopping)
-            {
-                await _signal.WaitAsync().ConfigureAwait(false);
-            }
 
+        // WaitToReadAsync returns false only when the channel is completed and empty
+        while (await reader.WaitToReadAsync().ConfigureAwait(false))
+        {
             batch.Clear();
-            while (batch.Count < _maxBatchSize && _queue.TryDequeue(out var pending))
+            while (batch.Count < _maxBatchSize && reader.TryRead(out var pending))
             {
                 batch.Add(pending);
             }
 
-            if (batch.Count == 0)
+            if (batch.Count > 0)
             {
-                if (_stopping)
-                {
-                    return;
-                }
-                continue;
+                await WriteBatchAsync(batch).ConfigureAwait(false);
             }
-
-            // One permit was released per queued item: consume those of the extra items taken into this batch
-            for (var i = 1; i < batch.Count; i++)
-            {
-                _signal.Wait(0);
-            }
-
-            await WriteBatchAsync(batch).ConfigureAwait(false);
         }
     }
 

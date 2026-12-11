@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -529,6 +530,43 @@ namespace Audit.ImmuDB.UnitTest
 
             // Concurrent events are committed together: fewer transactions than events
             Assert.That(txIds.Count, Is.LessThan(events.Length));
+
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+        }
+
+        [Test]
+        public async Task TestImmuDbBatchWriter_StopWhileWriting_CompletesEveryAcceptedWrite()
+        {
+            await ImmuDbDataProvider.ResetClientCacheAsync();
+            var provider = new ImmuDbDataProvider(c => c
+                .Database(DatabaseUnverified)
+                .Username(UsernameUnverified)
+                .Password(Password)
+                .ClientBuilder(b => b.WithServerUrl(ServerUrl)));
+            var client = await provider.GetClientAsync(null);
+            var writer = new ImmuDbBatchWriter(client, 16, 1);
+
+            // Writes race with StopAsync: each one is either refused (ObjectDisposedException) or accepted and then committed
+            var writes = Enumerable.Range(0, 200).Select(i => Task.Run(async () =>
+            {
+                try
+                {
+                    await writer.WriteAsync(Encoding.UTF8.GetBytes($"stop-{Guid.NewGuid()}"), Encoding.UTF8.GetBytes($"value{i}"));
+                    return true;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return false;
+                }
+            })).ToArray();
+            var stop = Task.Run(() => writer.StopAsync());
+
+            var all = Task.WhenAll(writes.Cast<Task>().Append(stop));
+            var finished = await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.That(finished, Is.SameAs(all), "a write was accepted but never completed");
+            await all;
+
+            Assert.Throws<ObjectDisposedException>(() => writer.WriteAsync(new byte[] { 1 }, new byte[] { 1 }));
 
             await ImmuDbDataProvider.ResetClientCacheAsync();
         }
